@@ -230,6 +230,18 @@
   .ft8-msg.slot-a { background-color: #ffffff; }
   .ft8-msg.slot-b { background-color: var(--accent-bg, #f5f7ff); }
   .ft8-msg:hover { background-color: #e3f2fd; }
+  /* Worked flags: call-only=blue, grid-only=green, neither=purple. */
+  .ft8-msg.wk-call { background-color: #1e88e5; color: #fff; }
+  .ft8-msg.wk-grid { background-color: #43a047; color: #fff; }
+  .ft8-msg.wk-new { background-color: #8e24aa; color: #fff; }
+  .ft8-msg.wk-call .ft8-msg-utc,
+  .ft8-msg.wk-call .ft8-msg-grid,
+  .ft8-msg.wk-call .ft8-msg-meta,
+  .ft8-msg.wk-grid .ft8-msg-utc,
+  .ft8-msg.wk-grid .ft8-msg-call,
+  .ft8-msg.wk-grid .ft8-msg-meta,
+  .ft8-msg.wk-new .ft8-msg-utc,
+  .ft8-msg.wk-new .ft8-msg-meta { color: rgba(255, 255, 255, 0.85); }
   .ft8-msg.tx { background-color: #fff8e1; }
   .ft8-msg.to-me { background-color: #e8f5e9; }
   .ft8-msg.flash {
@@ -491,11 +503,21 @@
 
   function msgHtml(row, protocol) {
     const classes = ['ft8-msg'];
-    if (row.kind === 'tx') classes.push('tx');
-    else if (row.type === 'RX_TO_ME') classes.push('to-me');
+    if (row.kind === 'tx') {
+      classes.push('tx');
+    } else if (row.type === 'RX_TO_ME') {
+      classes.push('to-me');
+    } else {
+      const cw = !!row.call_worked;
+      const gw = !!row.grid_worked;
+      if (cw && !gw) classes.push('wk-call');
+      else if (!cw && gw) classes.push('wk-grid');
+      else if (!cw && !gw) classes.push('wk-new');
+    }
     const ts = slotStartOf(row.time, protocol);
     const period = periodSec(protocol);
     // Even/odd FT8(FT4) slot parity — same stripe for all rows in that slot.
+    // Overridden by wk-* / tx / to-me when those classes apply.
     classes.push((Math.round(ts / period) % 2 === 0) ? 'slot-a' : 'slot-b');
     const both = !!row.call_grid_worked;
     const strikeCall = both || !!row.call_worked;
