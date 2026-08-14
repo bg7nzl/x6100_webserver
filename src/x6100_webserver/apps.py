@@ -20,6 +20,7 @@ from . import adif_parse
 from . import ft8_state
 from . import models
 from . import settings
+from .exclusive import STATE_LOCK, exclusive
 
 app = bottle.Bottle()
 
@@ -80,6 +81,7 @@ def _resolve_filebrowser_path(filepath: str) -> pathlib.Path:
 # Bands API
 
 @app.get('/api/bands')
+@exclusive
 def get_bands(dbcon):
     bands = models.read_bands(dbcon)
     bottle.response.content_type = 'application/json'
@@ -87,6 +89,7 @@ def get_bands(dbcon):
 
 
 @app.put('/api/bands')
+@exclusive
 def add_band(dbcon):
     data = bottle.request.json
     try:
@@ -100,6 +103,7 @@ def add_band(dbcon):
 
 
 @app.post('/api/bands/<band_id:int>')
+@exclusive
 def update_band(band_id, dbcon):
     data = bottle.request.json
     try:
@@ -112,6 +116,7 @@ def update_band(band_id, dbcon):
 
 
 @app.delete('/api/bands/<band_id:int>')
+@exclusive
 def delete_band(band_id, dbcon):
     try:
         models.delete_band(dbcon, band_id)
@@ -124,6 +129,7 @@ def delete_band(band_id, dbcon):
 # Digital modes routes
 
 @app.get('/api/digital_modes')
+@exclusive
 def get_digital_modes(dbcon):
     d_modes = models.read_digital_modes(dbcon)
     bottle.response.content_type = 'application/json'
@@ -131,6 +137,7 @@ def get_digital_modes(dbcon):
 
 
 @app.put('/api/digital_modes')
+@exclusive
 def add_digital_mode(dbcon):
     data = bottle.request.json
     try:
@@ -144,6 +151,7 @@ def add_digital_mode(dbcon):
 
 
 @app.post('/api/digital_modes/<mode_id:int>')
+@exclusive
 def update_digital_mode(mode_id, dbcon):
     data = bottle.request.json
     try:
@@ -156,6 +164,7 @@ def update_digital_mode(mode_id, dbcon):
 
 
 @app.delete('/api/digital_modes/<mode_id:int>')
+@exclusive
 def delete_digital_mode(mode_id, dbcon):
     try:
         models.delete_digital_mode(dbcon, mode_id)
@@ -186,15 +195,36 @@ def digital_modes():
     return bottle.template('digital_modes')
 
 
+def _fsync_file(path: pathlib.Path) -> None:
+    with open(path, "rb") as f:
+        os.fsync(f.fileno())
+
+
+def _fsync_dir(path: pathlib.Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _serve_filebrowser_file(root: pathlib.Path, path: pathlib.Path, *, download: bool):
-    os.sync()
-    response = bottle.static_file(
-        str(path.relative_to(root)),
-        root=str(root),
-        download=download,
-    )
-    response.set_header("Cache-Control", "private, no-cache, no-store")
-    return response
+    with STATE_LOCK:
+        try:
+            _fsync_file(path)
+            _fsync_dir(path.parent)
+        except Exception:
+            pass
+        response = bottle.static_file(
+            str(path.relative_to(root)),
+            root=str(root),
+            download=download,
+        )
+        response.set_header("Cache-Control", "private, no-cache, no-store")
+        return response
 
 
 def _file_view_page(filepath: str, path: pathlib.Path):
@@ -314,6 +344,7 @@ def file_view_redirect(filepath=""):
 
 
 @app.post('/api/save_txt/<filepath:path>')
+@exclusive
 def save_txt(filepath=""):
     """Save .txt file: ASCII only, Linux line endings (\\n)."""
     path = _resolve_filebrowser_path(filepath)
@@ -353,11 +384,13 @@ def ft8_page():
 
 
 @app.get('/api/ft8/state')
+@exclusive
 def ft8_state_api():
     return ft8_state.to_dict(settings.FT8_STATE_PATH)
 
 
 @app.post('/api/ft8/command')
+@exclusive
 def ft8_command():
     data = bottle.request.json or {}
     line, err = ft8_state.build_command_line(data.get("verb"), data.get("arg"))
@@ -373,12 +406,16 @@ def dmesg_view():
     error = ""
     try:
         # Keep it simple for BusyBox environments (no GNU-only flags).
-        cp = subprocess.run(["dmesg"], capture_output=True, text=True)
+        cp = subprocess.run(
+            ["dmesg"], capture_output=True, text=True, timeout=5
+        )
         if cp.returncode != 0:
             error = (cp.stderr or "").strip() or f"dmesg exited with code {cp.returncode}"
         else:
             all_lines = (cp.stdout or "").splitlines()
             lines = all_lines[-200:]
+    except subprocess.TimeoutExpired:
+        error = "dmesg timed out"
     except Exception as e:
         error = str(e)
 
@@ -397,6 +434,7 @@ def _serve_screen(jpg):
 
 
 @app.get('/api/remote_screen')
+@exclusive
 def remote_screen():
     # Async handshake via req mtime as the only shared token:
     # - no param: touch when idle, else join pending capture; always return 202 {time}
@@ -461,6 +499,7 @@ def _write_remote_command(line):
 
 
 @app.post('/api/remote_input')
+@exclusive
 def remote_input():
     data = bottle.request.json or {}
     cmd_type = (data.get("type") or "").lower()
@@ -540,6 +579,7 @@ def logbook():
 
 
 @app.get('/api/logbook/adi')
+@exclusive
 def logbook_adi_list():
     path = pathlib.Path(settings.FT_LOG_ADI_PATH)
     bottle.response.content_type = 'application/json'
@@ -555,12 +595,14 @@ def logbook_adi_list():
 
 
 @app.get('/api/logbook/adi/download')
+@exclusive
 def logbook_adi_download():
     path = pathlib.Path(settings.FT_LOG_ADI_PATH)
     if not path.is_file():
         bottle.abort(404, "ft_log.adi not found")
     try:
-        os.sync()
+        _fsync_file(path)
+        _fsync_dir(path.parent)
     except Exception:
         pass
     response = bottle.static_file(
@@ -571,6 +613,7 @@ def logbook_adi_download():
 
 
 @app.post('/api/logbook/adi/upload')
+@exclusive
 def logbook_adi_upload():
     upload = bottle.request.files.get("file")
     if upload is None:
@@ -598,6 +641,7 @@ def logbook_adi_upload():
 
 
 @app.delete('/api/logbook/adi')
+@exclusive
 def logbook_adi_delete():
     path = pathlib.Path(settings.FT_LOG_ADI_PATH)
 
@@ -617,6 +661,7 @@ def logbook_adi_delete():
 
 
 @app.post('/api/logbook/qsolog/reset')
+@exclusive
 def logbook_qsolog_reset():
     path = pathlib.Path(settings.QSO_LOG_DB_PATH)
 
@@ -675,6 +720,7 @@ def update_time_by_ntp(server_address):
 
 
 @app.post('/api/update_time')
+@exclusive
 def update_time():
     data = bottle.request.json
 
@@ -726,6 +772,7 @@ def get_timezone():
 
 
 @app.post('/api/set_timezone')
+@exclusive
 def set_timezone():
     """Set the server timezone."""
     data = bottle.request.json
@@ -763,22 +810,6 @@ def _ota_max_bytes() -> int:
 
 def _ota_gui_bin_path() -> pathlib.Path:
     return pathlib.Path(getattr(settings, "GUI_BIN_PATH", "/usr/sbin/x6100_gui"))
-
-
-def _fsync_file(path: pathlib.Path) -> None:
-    with open(path, "rb") as f:
-        os.fsync(f.fileno())
-
-
-def _fsync_dir(path: pathlib.Path) -> None:
-    try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _ota_extract_and_verify(
@@ -887,6 +918,7 @@ def ota_page():
 
 
 @app.post("/api/ota/gui")
+@exclusive
 def ota_gui_upload():
     upload = bottle.request.files.get("file")
     if upload is None:
